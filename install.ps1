@@ -51,7 +51,7 @@ try {
             Write-Host 'FFmpeg is needed for AT600P. Rerun with -InstallFFmpeg to install it.'
         }
     }
-    Write-Host 'Ready. Start the mock GUI with: .\.venv\Scripts\python.exe -m acq --mock --output .\WinterP1_mock'
+    Write-Host 'Ready. Activate .venv in your terminal, then run: python -m acq'
 } finally {
     Pop-Location
 }

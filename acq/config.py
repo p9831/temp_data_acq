@@ -9,7 +9,7 @@ from .clothing import default_clothing_catalog
 class CameraConnectionConfig:
     host: str = "192.168.1.123"
     user: str = "admin"
-    password: str = field(default="", repr=False)
+    password: str = field(default="admin", repr=False)
     rtsp_url: str | None = None
     ffmpeg_path: str | None = None
     video_connection: str = "tap"       # tap | dual

@@ -164,6 +164,7 @@ class ShutterWindow(QMainWindow):
         row.addWidget(self.generate)
         form.addRow("受试者", row)
         self.approved = QCheckBox("同意参加本研究")
+        self.approved.setEnabled(bool(self.statement))
         form.addRow(self.approved)
         self.scopes = QButtonGroup(self)
         self.scope_buttons = {}
@@ -173,12 +174,14 @@ class ShutterWindow(QMainWindow):
             self.scope_buttons[code] = radio
             form.addRow(radio)
         self.scope_buttons["undecided"].setChecked(True)
-        statement = QLabel((self.statement or {}).get("text", "正式采集需载入研究负责人确认的同意说明。"))
+        statement = QLabel((self.statement or {}).get(
+            "text", "正式登记前，请将研究负责人批准的 approved_consent.json 放在项目目录，再重启程序。"))
         statement.setWordWrap(True)
         statement.setTextFormat(Qt.TextFormat.PlainText)
         show = QPushButton("查看同意说明")
         show.setCheckable(True)
-        statement.hide()
+        show.setChecked(not self.statement)
+        statement.setVisible(not self.statement)
         show.toggled.connect(statement.setVisible)
         form.addRow(show)
         form.addRow(statement)
@@ -278,7 +281,11 @@ class ShutterWindow(QMainWindow):
 
         def done(camera):
             self.camera.set_snapshot(camera)
-            self.status.setText("相机已连接 · 登记本位后可拍照" if camera else "相机已断开")
+            if camera:
+                message = "登记本位后可拍照" if self.statement else "请载入同意说明后登记"
+                self.status.setText(f"相机已连接 · {message}")
+            else:
+                self.status.setText("相机已断开")
 
         self._run(work, done, "正在切换相机连接…")
 

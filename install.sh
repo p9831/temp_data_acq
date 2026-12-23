@@ -27,4 +27,4 @@ fi
 .venv/bin/python -c "$version_check"
 .venv/bin/python -m pip --disable-pip-version-check install --only-binary=:all: -r requirements.txt
 .venv/bin/python -m pip check
-printf 'Ready. Start: .venv/bin/python -m acq --mock --output ./WinterP1_mock\n'
+printf 'Ready. Activate with: source .venv/bin/activate\nThen start: python -m acq\n'

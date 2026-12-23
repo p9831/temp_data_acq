@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from acq.app import build_controller
+from acq.app import build_controller, main
 from acq.backends.mock import MockBackend
 from acq.config import AppConfig
 from acq.controller import AcquisitionController
@@ -137,6 +137,54 @@ class ShutterStoreTest(unittest.TestCase):
 
 
 class ShutterWindowTest(unittest.TestCase):
+    def test_no_argument_launch_uses_camera_defaults_and_loads_local_consent(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+
+        from acq.backends.real import RealBackend
+        from acq.ui.p1_shutter_window import ShutterWindow
+
+        app = QApplication.instance() or QApplication([])
+        observed = []
+
+        def inspect_window():
+            window = next(w for w in app.topLevelWidgets() if isinstance(w, ShutterWindow) and w.isVisible())
+            observed.append((window.config, window.statement, window.approved.isEnabled(), window.begin.isEnabled()))
+            window.close()
+            until = time.monotonic() + 3
+            while window.isVisible() and time.monotonic() < until:
+                QTest.qWait(20)
+            return int(window.isVisible())
+
+        previous_directory = Path.cwd()
+        with tempfile.TemporaryDirectory() as root:
+            try:
+                os.chdir(root)
+                with (
+                    patch.dict(os.environ, {"ACQ_CAMERA_PASSWORD": ""}),
+                    patch("acq.app.logs.setup_logging"),
+                    patch("acq.app.logs.install_exception_hooks"),
+                    patch.object(RealBackend, "connect") as connect,
+                    patch.object(QApplication, "exec", side_effect=inspect_window),
+                ):
+                    self.assertEqual(main([]), 0)
+                    Path("approved_consent.json").write_text(
+                        '{"version":"test-v1","text":"Test consent"}', encoding="utf-8")
+                    self.assertEqual(main([]), 0)
+                    connect.assert_not_called()
+                self.assertFalse(Path("WinterP1").exists())
+            finally:
+                os.chdir(previous_directory)
+
+        config, statement, approved, begin = observed[0]
+        self.assertFalse(config.mock)
+        self.assertEqual(config.output_root, "WinterP1")
+        self.assertEqual((config.camera.host, config.camera.user, config.camera.password),
+                         ("192.168.1.123", "admin", "admin"))
+        self.assertEqual((statement, approved, begin), (None, False, False))
+        self.assertEqual(observed[1][1:], ({"version": "test-v1", "text": "Test consent"}, True, False))
+
     def test_hotkey_focus_repeat_and_handoff(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtCore import QEvent, Qt
