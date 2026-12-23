@@ -31,9 +31,9 @@ def _choice(items) -> QComboBox:
 
 
 class ShutterWindow(QMainWindow):
-    def __init__(self, config, controller, statement: dict | None):
+    def __init__(self, config, controller):
         super().__init__()
-        self.config, self.controller, self.statement = config, controller, statement
+        self.config, self.controller = config, controller
         self.store = ShutterVisit(Path(config.output_root).resolve(), config.clothing_catalog, config.mock)
         self._root_lock = None
         self._task = None
@@ -163,8 +163,7 @@ class ShutterWindow(QMainWindow):
         row.addWidget(self.subject, 1)
         row.addWidget(self.generate)
         form.addRow("受试者", row)
-        self.approved = QCheckBox("同意参加本研究")
-        self.approved.setEnabled(bool(self.statement))
+        self.approved = QCheckBox("已确认受试者签署纸质知情同意书")
         form.addRow(self.approved)
         self.scopes = QButtonGroup(self)
         self.scope_buttons = {}
@@ -174,17 +173,6 @@ class ShutterWindow(QMainWindow):
             self.scope_buttons[code] = radio
             form.addRow(radio)
         self.scope_buttons["undecided"].setChecked(True)
-        statement = QLabel((self.statement or {}).get(
-            "text", "正式登记前，请将研究负责人批准的 approved_consent.json 放在项目目录，再重启程序。"))
-        statement.setWordWrap(True)
-        statement.setTextFormat(Qt.TextFormat.PlainText)
-        show = QPushButton("查看同意说明")
-        show.setCheckable(True)
-        show.setChecked(not self.statement)
-        statement.setVisible(not self.statement)
-        show.toggled.connect(statement.setVisible)
-        form.addRow(show)
-        form.addRow(statement)
         self.begin = QPushButton("登记并开始本位")
         self.begin.setObjectName("primaryAction")
         self.begin.clicked.connect(self._begin)
@@ -281,11 +269,7 @@ class ShutterWindow(QMainWindow):
 
         def done(camera):
             self.camera.set_snapshot(camera)
-            if camera:
-                message = "登记本位后可拍照" if self.statement else "请载入同意说明后登记"
-                self.status.setText(f"相机已连接 · {message}")
-            else:
-                self.status.setText("相机已断开")
+            self.status.setText("相机已连接 · 登记本位后可拍照" if camera else "相机已断开")
 
         self._run(work, done, "正在切换相机连接…")
 
@@ -310,7 +294,7 @@ class ShutterWindow(QMainWindow):
         self.connect_camera.setText("断开相机" if connected else "连接相机")
         self.connect_camera.setEnabled(not busy and not active)
         self.registration.setEnabled(not busy and not active)
-        self.begin.setEnabled(connected and bool(self.statement) and self.approved.isChecked())
+        self.begin.setEnabled(connected and self.approved.isChecked())
         self.operator.setEnabled(not busy and not active)
         self.details.setEnabled(not busy and (not active or capturing))
         self.details.setup.setEnabled(not active)
@@ -365,7 +349,7 @@ class ShutterWindow(QMainWindow):
         args = (self.subject.text(), self.details.location.currentText(), self.details.distance.text(),
                 self.operator.text(), self.approved.isChecked(),
                 next(code for code, button in self.scope_buttons.items() if button.isChecked()),
-                self.statement, details)
+                details)
 
         def work():
             self._lock_root()

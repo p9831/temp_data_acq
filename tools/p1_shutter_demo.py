@@ -111,7 +111,7 @@ def run(output: Path, screenshots: Path, font: Path | None) -> int:
             wait(lambda: window.subject.text() == "P001")
             click(window.approved)
             click(window.scope_buttons["project_only"])
-            shot("01-consent-and-shutters")
+            shot("01-registration-and-shutters")
             window.tabs.setCurrentIndex(1)
             details = window.details
             details.location.setEditText("第一食堂一楼")
@@ -160,6 +160,8 @@ def run(output: Path, screenshots: Path, font: Path | None) -> int:
             shot("04-nine-captures")
             click(window.finish)
             wait(lambda: window._task is None and window.store.doc is None)
+            with (output / "samples.csv").open(encoding="utf-8-sig", newline="") as csv_file:
+                assert {row["sharing_scope"] for row in csv.DictReader(csv_file)} == {"project_only"}
             assert all(not radio.isChecked() for code, radio in window.scope_buttons.items() if code != "undecided")
             assert not window.subject.text() and not window.approved.isChecked()
             shot("05-completed")

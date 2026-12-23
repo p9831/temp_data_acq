@@ -18,7 +18,7 @@ from acq.backends.mock import MockBackend
 from acq.config import AppConfig
 from acq.controller import AcquisitionController
 from acq.export import read_tiff_array
-from acq.p1_shutter import CSV_FIELDS, VERSION, ShutterVisit, consent_statement
+from acq.p1_shutter import CSV_FIELDS, VERSION, ShutterVisit
 from acq.util import read_json, wall_iso
 
 
@@ -49,7 +49,7 @@ class ShutterStoreTest(unittest.TestCase):
 
     def begin(self, subject="P001"):
         return self.store.begin(subject, "食堂", "2", "模拟", True, "project_only",
-                                consent_statement(None, True), details(), self.camera.p1_shutter_config().to_dict())
+                                details(), self.camera.p1_shutter_config().to_dict())
 
     def trigger(self, pose, count):
         return self.store.capture(pose, count, (time.monotonic(), wall_iso()), self.camera)
@@ -105,6 +105,9 @@ class ShutterStoreTest(unittest.TestCase):
         self.assertTrue(all(row["vote_time_iso"] == first_mark[1] for row in rows))
         self.assertTrue(all((float(row["delta_s"]) < 0) == (row["pose"] == "front") for row in rows))
         doc = read_json(str(directory / "visit.json"))
+        self.assertNotIn("statement", doc["consent"])
+        self.assertNotIn("statement_version", doc["consent"])
+        self.assertEqual({row["sharing_scope"] for row in rows}, {"project_only"})
         self.assertEqual(doc["vote_revisions"][-1]["submitted_time_iso"], correction[1])
         self.assertEqual(doc["vote_revisions"][-1]["correction_of_version"], 1)
         self.assertEqual(len(list(directory.glob("*.tiff"))), 4)
@@ -127,17 +130,23 @@ class ShutterStoreTest(unittest.TestCase):
         self.assertEqual([second[k] for k in ("vote_id", "vote_time_iso", "tsv", "delta_s")], [""] * 4)
 
     def test_recovery_does_not_drop_captured_photo(self):
-        self.begin()
+        doc = self.begin()
+        doc["consent"].update(statement_version="legacy-v1", statement="Previously recorded text")
+        legacy_consent = dict(doc["consent"])
         self.trigger("right", 1)
         resumed = ShutterVisit(self.root, self.camera.config.clothing_catalog, True)
         self.assertEqual(resumed.recover_interrupted(), 1)
         self.assertEqual(resumed.recover_interrupted(), 0)
-        self.assertEqual(len(self.rows()), 1)
-        self.assertEqual(read_json(str(self.root / "P001_V01" / "visit.json"))["status"], "interrupted")
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["sharing_scope"], "project_only")
+        restored = read_json(str(self.root / "P001_V01" / "visit.json"))
+        self.assertEqual(restored["status"], "interrupted")
+        self.assertEqual(restored["consent"], legacy_consent)
 
 
 class ShutterWindowTest(unittest.TestCase):
-    def test_no_argument_launch_uses_camera_defaults_and_loads_local_consent(self):
+    def test_no_argument_launch_uses_camera_defaults_without_consent_file(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
@@ -150,7 +159,7 @@ class ShutterWindowTest(unittest.TestCase):
 
         def inspect_window():
             window = next(w for w in app.topLevelWidgets() if isinstance(w, ShutterWindow) and w.isVisible())
-            observed.append((window.config, window.statement, window.approved.isEnabled(), window.begin.isEnabled()))
+            observed.append((window.config, window.approved.isEnabled(), window.begin.isEnabled()))
             window.close()
             until = time.monotonic() + 3
             while window.isVisible() and time.monotonic() < until:
@@ -169,21 +178,20 @@ class ShutterWindowTest(unittest.TestCase):
                     patch.object(QApplication, "exec", side_effect=inspect_window),
                 ):
                     self.assertEqual(main([]), 0)
-                    Path("approved_consent.json").write_text(
-                        '{"version":"test-v1","text":"Test consent"}', encoding="utf-8")
+                    Path("approved_consent.json").write_text("{", encoding="utf-8")
                     self.assertEqual(main([]), 0)
                     connect.assert_not_called()
                 self.assertFalse(Path("WinterP1").exists())
             finally:
                 os.chdir(previous_directory)
 
-        config, statement, approved, begin = observed[0]
+        config, approved, begin = observed[0]
         self.assertFalse(config.mock)
         self.assertEqual(config.output_root, "WinterP1")
         self.assertEqual((config.camera.host, config.camera.user, config.camera.password),
                          ("192.168.1.123", "admin", "admin"))
-        self.assertEqual((statement, approved, begin), (None, False, False))
-        self.assertEqual(observed[1][1:], ({"version": "test-v1", "text": "Test consent"}, True, False))
+        self.assertEqual((approved, begin), (True, False))
+        self.assertEqual(observed[1][1:], (True, False))
 
     def test_hotkey_focus_repeat_and_handoff(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -197,7 +205,7 @@ class ShutterWindowTest(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as root:
             config = AppConfig(mock=True, preset=VERSION, output_root=root, operator="mock")
-            test_window = ShutterWindow(config, build_controller(config), consent_statement(None, True))
+            test_window = ShutterWindow(config, build_controller(config))
             test_window.show()
             test_window.activateWindow()
 
@@ -218,6 +226,7 @@ class ShutterWindowTest(unittest.TestCase):
                 test_window.details.quick["top", ("long_shirt",)].click()
                 test_window.approved.setChecked(True)
                 test_window.scope_buttons["request"].setChecked(True)
+                self.assertTrue(test_window.begin.isEnabled())
                 test_window.begin.click()
                 wait(lambda: test_window.store.doc is not None and test_window._task is None)
                 test_window.shutter_mode.setCurrentIndex(0)
@@ -236,6 +245,8 @@ class ShutterWindowTest(unittest.TestCase):
                 wait(lambda: test_window._task is None and test_window.store.doc["vote_revisions"])
                 test_window.finish.click()
                 wait(lambda: test_window.store.doc is None and test_window._task is None)
+                with (Path(root) / "samples.csv").open(encoding="utf-8-sig", newline="") as stream:
+                    self.assertEqual(next(csv.DictReader(stream))["sharing_scope"], "request")
                 self.assertFalse(test_window.approved.isChecked())
                 self.assertTrue(test_window.scope_buttons["undecided"].isChecked())
                 self.assertEqual(test_window.subject.text(), "")

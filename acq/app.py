@@ -6,7 +6,6 @@ import argparse
 import logging
 import os
 import sys
-from pathlib import Path
 
 from . import logs
 from .config import AppConfig, CameraConnectionConfig
@@ -35,7 +34,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ffmpeg", help="ffmpeg 可执行文件路径")
     parser.add_argument("--video-connection", choices=("tap", "dual"), default="tap",
                         help="预览连接方式")
-    parser.add_argument("--p1-consent", help="同意说明 JSON（正式模式默认读取 approved_consent.json）")
     parser.add_argument("--log", help="运行日志路径")
     args = parser.parse_args(argv)
     password = "" if args.mock else os.environ.get("ACQ_CAMERA_PASSWORD") or defaults.password
@@ -43,12 +41,6 @@ def main(argv: list[str] | None = None) -> int:
     logs.setup_logging(args.log)
     logs.install_exception_hooks()
     try:
-        from .p1_shutter import consent_statement
-
-        consent_path = args.p1_consent
-        if not args.mock and consent_path is None and Path("approved_consent.json").is_file():
-            consent_path = "approved_consent.json"
-        statement = consent_statement(consent_path, args.mock)
         from PySide6.QtWidgets import QApplication
         from .ui.p1_shutter_window import ShutterWindow
 
@@ -60,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         app = QApplication.instance() or QApplication(sys.argv[:1])
         app.setApplicationName("AT600P 冬季 P1 快采")
         app.setOrganizationName("AT600P-Acq")
-        window = ShutterWindow(config, build_controller(config), statement)
+        window = ShutterWindow(config, build_controller(config))
         window.show()
         return int(app.exec())
     except Exception as exc:

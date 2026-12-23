@@ -36,18 +36,6 @@ CSV_FIELDS = (
 VISIT_PATTERN = re.compile(r"([A-Z][A-Z0-9-]{1,19})_V(\d{2,})")
 
 
-def consent_statement(path: str | None, mock: bool) -> dict | None:
-    if path:
-        data = read_json(str(path))
-        if not isinstance(data, dict) or not all(isinstance(data.get(key), str) and data[key].strip()
-                                                 for key in ("version", "text")):
-            raise ValueError("同意说明 JSON 应提供非空 version 和 text")
-        return {key: data[key] for key in ("version", "text")}
-    if mock:
-        return {"version": "mock-consent-1", "text": "仅用于模拟验收。这里记录虚拟受试者的参与与共享选择。"}
-    return None
-
-
 def visits(root: Path) -> list[dict]:
     rows = []
     for path in sorted(root.glob("*/visit.json")):
@@ -138,14 +126,18 @@ class ShutterVisit:
         return f"P{n:03d}"
 
     def begin(self, subject: str, location: str, distance: str, operator: str, approved: bool,
-              scope: str, statement: dict | None, details: dict, camera: dict) -> dict:
+              scope: str, details: dict, camera: dict) -> dict:
         if self.doc is not None:
             raise ValueError("请先完成本次到访")
         subject = subject.strip().upper()
         if not re.fullmatch(r"[A-Z][A-Z0-9-]{1,19}", subject):
             raise ValueError("请输入匿名编号，例如 P001")
-        if not operator.strip() or not approved or not statement or scope not in SHARING:
-            raise ValueError("请填写操作员并依据已确认的说明登记参与同意及共享选择")
+        if not operator.strip():
+            raise ValueError("请填写操作员")
+        if not approved:
+            raise ValueError("请确认受试者已签署纸质知情同意书")
+        if scope not in SHARING:
+            raise ValueError("共享范围无效")
         self.setup = p1.capture_setup(location, distance, self.setup)
         extra = self._details(subject, self.setup, details)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -163,8 +155,7 @@ class ShutterVisit:
             "clock_run_id": uuid.uuid4().hex, "end_time_iso": None,
             "station": {**self.setup, "operator": operator.strip()},
             "consent": {"participation": True, "sharing_scope": scope, "sharing_label": SHARING[scope],
-                        "recorded_time_iso": now, "statement_version": statement["version"],
-                        "statement": statement["text"]},
+                        "recorded_time_iso": now},
             "temperature": {"unit": "degC", "dtype": "float32", "formula": "float32(AD)*float32(a)+float32(b)",
                             "time_basis": "temperature_source_receive", "exposure_time_available": False},
             "preview": {"format": "gray8", "lower_degC": 20, "upper_degC": 40,
