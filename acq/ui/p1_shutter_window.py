@@ -1,0 +1,485 @@
+"""冬季 P1 v2 操作台。相机与落盘任务统一在后台串行执行。"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QLockFile, QThreadPool, QTimer, Qt
+from PySide6.QtWidgets import (
+    QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QFormLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
+    QRadioButton, QScrollArea, QSplitter, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+)
+
+from .. import p1_clo
+from ..clothing import normalize_clothing
+from ..p1_shutter import POSES, SHARING, ShutterVisit
+from ..scales import SCALE_KEYS, WINTER_P1_SCALES
+from ..util import redact, wall_iso
+from .tasks import _STYLE, _Task, _TaskReceiver
+from .p1_details import P1DetailsPanel
+from .panels import CameraPanel
+from .preview import PreviewView
+
+
+def _choice(items) -> QComboBox:
+    combo = QComboBox()
+    for label, code in items:
+        combo.addItem(label, code)
+    return combo
+
+
+class ShutterWindow(QMainWindow):
+    def __init__(self, config, controller, statement: dict | None):
+        super().__init__()
+        self.config, self.controller, self.statement = config, controller, statement
+        self.store = ShutterVisit(Path(config.output_root).resolve(), config.clothing_catalog, config.mock)
+        self._root_lock = None
+        self._task = None
+        self._receiver = None
+        self._closing = False
+        self._exit_ready = False
+        self._editing_vote = False
+        self.setWindowTitle("冬季 P1 快采 · 快门版 v2")
+        self.setStyleSheet(_STYLE + """
+            QPushButton#shutter { background: #174976; color: white; font-weight: bold;
+                                  border: 1px solid #143d61; border-radius: 6px; padding: 6px 8px; }
+            QPushButton#shutter:hover { background: #205c91; }
+            QPushButton#shutter:disabled { background: #dfe7ee; color: #5b7186; border-color: #cbd7e1; }
+        """)
+        self.resize(config.ui.window_width or 1366, config.ui.window_height or 768)
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        head = QHBoxLayout()
+        head.addWidget(QLabel("模拟相机" if config.mock else "AT600P"))
+        head.addWidget(QLabel("数据目录"))
+        self.output = QLineEdit(str(self.store.root))
+        self.output.setReadOnly(True)
+        head.addWidget(self.output, 1)
+        head.addWidget(QLabel("操作员"))
+        self.operator = QLineEdit(config.operator)
+        self.operator.setMaximumWidth(155)
+        head.addWidget(self.operator)
+        self.connect_camera = QPushButton("连接相机")
+        self.connect_camera.setObjectName("primaryAction")
+        self.connect_camera.clicked.connect(self._connect)
+        head.addWidget(self.connect_camera)
+        layout.addLayout(head)
+
+        splitter = QSplitter()
+        splitter.setChildrenCollapsible(False)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        self.preview = PreviewView()
+        self.preview.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.preview.setMinimumHeight(275)
+        left_layout.addWidget(self.preview, 1)
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(QLabel("受试者的左手、右手决定方向"))
+        toolbar.addStretch()
+        self.shutter_mode = _choice([("单张", 1), ("连拍 3 张", 3)])
+        self.shutter_mode.setCurrentIndex(1)
+        self.shutter_mode.setAccessibleName("快门模式")
+        toolbar.addWidget(self.shutter_mode)
+        left_layout.addLayout(toolbar)
+        shutters = QHBoxLayout()
+        self.shutters = {}
+        for pose, title in zip(POSES, ("1  正面拍照", "2  受试者向左转\n拍照", "3  受试者向右转\n拍照")):
+            button = QPushButton(title)
+            button.setObjectName("shutter")
+            button.setMinimumHeight(60)
+            button.clicked.connect(lambda _, direction=pose: self._shoot(direction))
+            self.shutters[pose] = button
+            shutters.addWidget(button, 1)
+        left_layout.addLayout(shutters)
+        self.counts = QLabel()
+        self.counts.setStyleSheet("font-weight: 600; color: #174976;")
+        left_layout.addWidget(self.counts)
+        self.status = QLabel("连接相机后登记本位。热像仅在按快门时保存。")
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        left_layout.addWidget(self.status)
+        splitter.addWidget(left)
+
+        self.tabs = QTabWidget()
+        self.details = P1DetailsPanel(config.clothing_catalog)
+        self.details.save.clicked.connect(self._save_details)
+        self.details.load_profile.hide()
+        self.details.find_reading.clicked.connect(self._find_reading)
+        self.details.location.currentTextChanged.connect(lambda _: self.details.clear_environment())
+        self.details.distance.textChanged.connect(lambda _: self.details.clear_environment())
+        self.clo = QLabel()
+        self.clo.setWordWrap(True)
+        self.details.layout().insertWidget(self.details.layout().indexOf(self.details.feedback), self.clo)
+        self.details.clothing.selection_changed.connect(self._update_clo)
+        self.camera = CameraPanel()
+        self.camera.read_requested.connect(lambda: self._run(self.controller.read_camera_config, self.camera.set_snapshot))
+        self.camera.apply_requested.connect(lambda settings: self._run(
+            lambda: self.controller.apply_camera_settings(settings), self.camera.set_snapshot))
+        self.camera.recalibrate_requested.connect(lambda: self._run(
+            self.controller.recalibrate, self.camera.set_calibration_result))
+        self.camera.focus_requested.connect(lambda action, kwargs: self._run(
+            lambda: self.controller.refocus(action, **kwargs), self.camera.set_focus_state))
+        self._build_survey()
+        self._tab("环境、受试者与衣物", self.details)
+        self._tab("相机与标定", self.camera)
+        splitter.addWidget(self.tabs)
+        splitter.setStretchFactor(0, 6)
+        splitter.setStretchFactor(1, 5)
+        splitter.setSizes([735, 590])
+        layout.addWidget(splitter, 1)
+        self.setCentralWidget(root)
+        self._update_clo()
+        self._refresh()
+        QApplication.instance().installEventFilter(self)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(85)
+
+    def _tab(self, title: str, body: QWidget) -> None:
+        scroller = QScrollArea()
+        scroller.setWidgetResizable(True)
+        inside = QWidget()
+        layout = QVBoxLayout(inside)
+        layout.setContentsMargins(5, 5, 5, 4)
+        layout.addWidget(body)
+        layout.addStretch()
+        scroller.setWidget(inside)
+        self.tabs.addTab(scroller, title)
+
+    def _build_survey(self) -> None:
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.registration = QGroupBox("本位登记与授权")
+        form = QFormLayout(self.registration)
+        self.subject = QLineEdit()
+        self.subject.setPlaceholderText("匿名编号，复采沿用原编号")
+        self.generate = QPushButton("生成编号")
+        self.generate.clicked.connect(lambda: self._run(self.store.next_subject, self.subject.setText))
+        row = QHBoxLayout()
+        row.addWidget(self.subject, 1)
+        row.addWidget(self.generate)
+        form.addRow("受试者", row)
+        self.approved = QCheckBox("同意参加本研究")
+        form.addRow(self.approved)
+        self.scopes = QButtonGroup(self)
+        self.scope_buttons = {}
+        for code, text in SHARING.items():
+            radio = QRadioButton(text)
+            self.scopes.addButton(radio)
+            self.scope_buttons[code] = radio
+            form.addRow(radio)
+        self.scope_buttons["undecided"].setChecked(True)
+        statement = QLabel((self.statement or {}).get("text", "正式采集需载入研究负责人确认的同意说明。"))
+        statement.setWordWrap(True)
+        statement.setTextFormat(Qt.TextFormat.PlainText)
+        show = QPushButton("查看同意说明")
+        show.setCheckable(True)
+        statement.hide()
+        show.toggled.connect(statement.setVisible)
+        form.addRow(show)
+        form.addRow(statement)
+        self.begin = QPushButton("登记并开始本位")
+        self.begin.setObjectName("primaryAction")
+        self.begin.clicked.connect(self._begin)
+        form.addRow(self.begin)
+        self.approved.toggled.connect(self._refresh)
+        layout.addWidget(self.registration)
+        self.survey = QGroupBox("本轮问卷")
+        survey = QFormLayout(self.survey)
+        self.answers = {}
+        for key in SCALE_KEYS:
+            scale = WINTER_P1_SCALES[key]
+            combo = _choice([("选择答案", "unset"), ("缺答", None)] +
+                            [(f"{item['code']}  {item['label']}", item["code"]) for item in scale["options"]])
+            combo.setAccessibleName(key)
+            label = QLabel(f"{key} · {scale['question']}")
+            label.setWordWrap(True)
+            survey.addRow(label, combo)
+            self.answers[key] = combo
+        self.submit_vote = QPushButton("提交本轮")
+        self.submit_vote.clicked.connect(self._submit)
+        self.correct = QPushButton("更正本轮")
+        self.correct.clicked.connect(self._correction)
+        self.vote_display = QLabel()
+        self.vote_display.setWordWrap(True)
+        survey.addRow(self.submit_vote)
+        survey.addRow(self.correct)
+        survey.addRow(self.vote_display)
+        layout.addWidget(self.survey)
+        actions = QHBoxLayout()
+        self.finish = QPushButton("完成并下一位")
+        self.finish.setObjectName("primaryAction")
+        self.finish.clicked.connect(lambda: self._finish(False))
+        self.abort = QPushButton("中止并保留已拍照片")
+        self.abort.clicked.connect(lambda: self._finish(True))
+        for button in (self.finish, self.abort):
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        self.last_visit = QLabel()
+        self.last_visit.setWordWrap(True)
+        self.last_visit.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.last_visit)
+        self._tab("登记、共享与问卷", body)
+
+    def eventFilter(self, watched, event) -> bool:
+        if (event.type() == QEvent.Type.KeyPress and self.isActiveWindow() and not QApplication.activePopupWidget()
+                and event.modifiers() in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)):
+            poses = {Qt.Key.Key_1: "front", Qt.Key.Key_2: "left", Qt.Key.Key_3: "right"}
+            pose = poses.get(event.key())
+            focus = QApplication.focusWidget()
+            while focus is not None and focus is not self:
+                if isinstance(focus, (QLineEdit, QComboBox, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+                    return False
+                focus = focus.parentWidget()
+            if pose and self.store.doc is not None:
+                if not event.isAutoRepeat() and self.shutters[pose].isEnabled():
+                    self.shutters[pose].click()
+                return True
+        return super().eventFilter(watched, event)
+
+    def _run(self, fn, done=None, message: str | None = None) -> None:
+        if self._task is not None:
+            return
+        if message:
+            self.status.setText(message)
+        task = _Task(fn)
+
+        def drop():
+            self._task = self._receiver = None
+
+        def finish(result):
+            if done:
+                done(result)
+            self._refresh()
+
+        def failed(reason):
+            self._closing = False
+            self.status.setText(f"操作失败 · {redact(reason, [self.config.camera.password])}")
+            self._refresh()
+
+        receiver = _TaskReceiver(self, finish, failed, drop)
+        task.signals.done.connect(receiver.handle_done, Qt.ConnectionType.QueuedConnection)
+        task.signals.failed.connect(receiver.handle_failed, Qt.ConnectionType.QueuedConnection)
+        self._task, self._receiver = task, receiver
+        self._refresh()
+        QThreadPool.globalInstance().start(task)
+
+    def _connect(self) -> None:
+        def work():
+            if self.controller.connected:
+                self.controller.disconnect()
+                return None
+            self.controller.connect()
+            return self.controller.read_camera_config()
+
+        def done(camera):
+            self.camera.set_snapshot(camera)
+            self.status.setText("相机已连接 · 登记本位后可拍照" if camera else "相机已断开")
+
+        self._run(work, done, "正在切换相机连接…")
+
+    def _tick(self) -> None:
+        if self.controller.connected:
+            try:
+                frame = self.controller.latest_preview()
+                stale = frame is None or frame.age_s() > self.config.camera.max_video_age_s
+                self.preview.set_frame(frame, stale=stale, message="等待相机的实时预览" if stale else "")
+            except Exception:
+                self.preview.set_frame(None, stale=True, message="相机预览不可用")
+        else:
+            self.preview.clear()
+        self.details.update_reading_label()
+
+    def _refresh(self) -> None:
+        busy = self._task is not None
+        doc = self.store.doc
+        active = bool(doc)
+        capturing = active and doc["status"] == "active" and not busy
+        connected = self.controller.connected
+        self.connect_camera.setText("断开相机" if connected else "连接相机")
+        self.connect_camera.setEnabled(not busy and not active)
+        self.registration.setEnabled(not busy and not active)
+        self.begin.setEnabled(connected and bool(self.statement) and self.approved.isChecked())
+        self.operator.setEnabled(not busy and not active)
+        self.details.setEnabled(not busy and (not active or capturing))
+        self.details.setup.setEnabled(not active)
+        self.details.save.setEnabled(capturing)
+        self.camera.setEnabled(not busy)
+        self.camera.set_connected(connected)
+        self.shutter_mode.setEnabled(not busy)
+        for button in self.shutters.values():
+            button.setEnabled(capturing and connected)
+        self.survey.setEnabled(capturing)
+        submitted = bool(doc and doc["vote_revisions"])
+        self.submit_vote.setVisible(not submitted or self._editing_vote)
+        self.submit_vote.setText("保存更正" if self._editing_vote else "提交本轮")
+        self.correct.setVisible(submitted and not self._editing_vote)
+        for field in self.answers.values():
+            field.setEnabled(not submitted or self._editing_vote)
+        self.finish.setEnabled(active and not busy)
+        self.abort.setEnabled(capturing)
+        self.counts.setText(self._count_text(doc))
+
+    @staticmethod
+    def _count_text(doc: dict | None) -> str:
+        images = (doc or {}).get("images", [])
+        return "    ·    ".join(f"{label} {sum(image['pose'] == key and image['status'] == 'saved' for image in images)} 张"
+                                 for key, label in POSES.items())
+
+    def _details(self):
+        try:
+            return self.details.payload()
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return None
+
+    def _lock_root(self) -> None:
+        if self._root_lock is not None:
+            return
+        self.store.root.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(self.store.root / ".winter-p1.lock"))
+        if not lock.tryLock(0):
+            raise OSError("此数据目录已由另一采集进程打开")
+        try:
+            self.store.recover_interrupted()
+            self._root_lock = lock
+        except Exception:
+            lock.unlock()
+            raise
+
+    def _begin(self) -> None:
+        details = self._details()
+        if details is None:
+            return
+        args = (self.subject.text(), self.details.location.currentText(), self.details.distance.text(),
+                self.operator.text(), self.approved.isChecked(),
+                next(code for code, button in self.scope_buttons.items() if button.isChecked()),
+                self.statement, details)
+
+        def work():
+            self._lock_root()
+            ok, reason = self.controller.ready()
+            if not ok:
+                raise ValueError(reason)
+            return self.store.begin(*args, self.controller.p1_shutter_config().to_dict())
+
+        def done(doc):
+            self.status.setText(f"{doc['visit_id']} 已登记 · 看到姿态到位后按快门")
+            self.vote_display.setText("本轮未提交")
+            self.details.remember_location()
+            self.tabs.setCurrentIndex(0)
+            self.preview.setFocus()
+
+        self._run(work, done, "正在登记并保存本位资料…")
+
+    def _shoot(self, pose: str) -> None:
+        stamp = (time.monotonic(), wall_iso())
+        count = self.shutter_mode.currentData()
+
+        def done(burst):
+            result = f"{POSES[pose]} {len(burst['images'])}/{count} 张已保存"
+            if burst["failures"]:
+                result += f" · {burst['failures'][0]['reason']}"
+            self.status.setText(result)
+            self.preview.setFocus()
+
+        self._run(lambda: self.store.capture(pose, count, stamp, self.controller), done,
+                  f"{POSES[pose]} · 正在等待新源帧并写盘…")
+
+    def _submit(self) -> None:
+        stamp = (time.monotonic(), wall_iso())
+        codes = {key: field.currentData() for key, field in self.answers.items()}
+        if "unset" in codes.values():
+            self.status.setText("请为每题选择答案或「缺答」")
+            return
+        correction = self._editing_vote
+
+        def done(vote):
+            self._editing_vote = False
+            anchor = self.store.doc["vote_anchor"]
+            self.vote_display.setText(f"已保存第 {vote['version']} 版 · "
+                                      + (f"参考 {anchor['time_iso']}" if anchor else "TSV 缺答，参考时刻待有效提交"))
+            self.status.setText("问卷已保存，可以继续拍摄")
+            self.preview.setFocus()
+
+        self._run(lambda: self.store.submit(codes, stamp, correction=correction), done)
+
+    def _correction(self) -> None:
+        self._editing_vote = True
+        self._refresh()
+
+    def _finish(self, aborted: bool) -> None:
+        details = self._details()
+        if details is None:
+            return
+
+        def done(doc):
+            vote = "问卷已提交" if doc["vote_revisions"] else "问卷未提交"
+            self.last_visit.setText(
+                f"{doc['visit_id']} · {'中止已保存' if doc['status'] == 'aborted' else '完成并已保存'}"
+                f"\n{self._count_text(doc)} · {vote}")
+            self.store.handoff()
+            self.details.reset_person(keep_instrument=True)
+            self._update_clo()
+            self.subject.clear()
+            self.approved.setChecked(False)
+            self.scope_buttons["undecided"].setChecked(True)
+            for field in self.answers.values():
+                field.setCurrentIndex(0)
+            self.vote_display.clear()
+            self._editing_vote = False
+            self.status.setText("本次照片与总表已对账，可以登记下一位")
+            self.tabs.setCurrentIndex(0)
+            self.subject.setFocus()
+            if self._closing:
+                self._shutdown()
+
+        self._run(lambda: self.store.complete(details, aborted=aborted), done, "正在保存资料并更新总表…")
+
+    def _update_clo(self) -> None:
+        payload = self.details.clothing.payload()
+        snapshot = normalize_clothing(self.store.catalog, payload["groups"], other_note=payload["other_note"])
+        estimate = p1_clo.estimate(snapshot)
+        if estimate["clo"] is None:
+            value = estimate["known_subtotal_clo"]
+            self.clo.setText(f"估算 clo · 已知小计 {value:.2f}（资料不全）" if value is not None else "估算 clo · 待填写")
+        else:
+            self.clo.setText(f"估算 clo  {estimate['clo']:.2f}")
+        self.clo.setStyleSheet("font-weight: 600; color: #174976;")
+
+    def _save_details(self) -> None:
+        if (details := self._details()) is not None:
+            self._run(lambda: self.store.save_details(details),
+                      lambda _: self.details.saved(details, "本次资料已保存。"))
+
+    def _find_reading(self) -> None:
+        location, distance = self.details.location.currentText(), self.details.distance.text()
+        self._run(lambda: self.store.latest_environment(location, distance), self.details.offer_reading)
+
+    def _shutdown(self) -> None:
+        def done(_):
+            if self._root_lock:
+                self._root_lock.unlock()
+            self._exit_ready = True
+            self.close()
+
+        self._run(self.controller.shutdown, done, "正在关闭相机…")
+
+    def closeEvent(self, event) -> None:
+        if self._exit_ready:
+            QApplication.instance().removeEventFilter(self)
+            event.accept()
+            return
+        event.ignore()
+        if self._task is not None:
+            self.status.setText("当前操作正在收尾，请稍后再关闭。")
+            return
+        self._closing = True
+        if self.store.doc is not None:
+            self._finish(True)
+        else:
+            self._shutdown()

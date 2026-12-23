@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+.tmp/
+WinterP1*/
+**/*_V[0-9]*/
+**/samples.csv
+**/visit.json
+**/raw_ad.npz
+*.log
+.env
+approved_consent.json
+acq_config.json
