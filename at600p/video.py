@@ -63,7 +63,8 @@ class VideoGrabber:
             "-rtsp_transport", "tcp", "-i", self.rtsp_url,
             "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
         ]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         with self._lock:
             self.latest = None
             self.latest_ts = 0.0

@@ -1,10 +1,16 @@
 # temp_data_acq
 
-AT600P 冬季现场快采程序。安装完成后，在项目目录运行 **`python -m acq`** 打开采集界面，点击「连接相机」。
+AT600P 冬季现场快采程序。Windows 便携版解压后双击 **`TempDataAcq.exe`**，打开采集界面并点击「连接相机」。源码安装版用 `python -m acq` 启动。
 
-## 1. 安装
+## 1. 准备程序
 
-下载 [ZIP](https://github.com/p9831/temp_data_acq/archive/refs/heads/main.zip) 并解压。后续命令均在包含 `install.cmd` 和 `acq/` 的目录运行。
+**Windows 10/11 x64 便携版**
+
+将 `TempDataAcq-windows-x64.zip` 完整解压到可写目录，双击其中的 `TempDataAcq.exe`。Python、Qt 和 FFmpeg 随包提供，无需运行安装脚本。请保留旁边的 `_internal` 和 `ffmpeg` 文件夹。查看[便携版和打包说明](docs/windows_portable.md)。
+
+**源码安装版**
+
+下载 [源码 ZIP](https://github.com/p9831/temp_data_acq/archive/refs/heads/main.zip) 并解压。在包含 `install.cmd` 和 `acq/` 的目录运行命令。
 
 - 在 **Windows 10/11 x64** 上，安装 [64 位 Python](https://www.python.org/downloads/windows/)（推荐 3.13），双击 `install.cmd`。脚本会创建 `.venv` 并安装依赖，缺少 FFmpeg 时通过 WinGet 安装。完成后打开新的终端，让 FFmpeg 的 PATH 更新生效。
 - 在 **Linux Mint 21/22 x86-64** 上，运行 `bash install.sh`。脚本会安装系统组件和 Python 依赖，并创建 `.venv`。
@@ -24,6 +30,8 @@ AT600P 冬季现场快采程序。安装完成后，在项目目录运行 **`pyt
 可用 `ping 192.168.1.123` 检查连通性。程序默认使用该 IP，启动无需提供浏览器网址。
 
 ## 3. 启动真机采集
+
+Windows 便携版双击 `TempDataAcq.exe`。源码版使用以下方式启动。
 
 Windows 命令提示符（CMD）
 

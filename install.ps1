@@ -6,29 +6,41 @@ param(
 $ErrorActionPreference = 'Stop'
 $versionCheck = "import struct, sys; sys.exit(0 if sys.implementation.name == 'cpython' and (3, 10) <= sys.version_info[:2] <= (3, 14) and struct.calcsize('P') == 8 else 1)"
 
+function Test-PythonRuntime([string]$Executable, [string[]]$Arguments) {
+    # Windows PowerShell can surface native stderr as a terminating error during probes.
+    $ErrorActionPreference = 'SilentlyContinue'
+    if (-not (Get-Command $Executable -CommandType Application -ErrorAction SilentlyContinue)) { return $false }
+    & $Executable @Arguments -c $versionCheck *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $venvPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $venvPython)) {
         $pythonArgs = @()
         if (-not $Python) {
-            if (Get-Command py -ErrorAction SilentlyContinue) {
-                $Python = 'py'
+            $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+            if ($launcher) {
                 foreach ($version in @('3.13', '3.14', '3.12', '3.11', '3.10')) {
-                    $candidate = & py "-$version" -c 'import sys; print(sys.executable)' 2>$null
-                    if ($LASTEXITCODE -eq 0 -and $candidate) {
+                    if (Test-PythonRuntime $launcher.Source @("-$version")) {
+                        $Python = $launcher.Source
                         $pythonArgs = @("-$version")
                         break
                     }
                 }
-            } elseif (Get-Command python -ErrorAction SilentlyContinue) {
-                $Python = 'python'
-            } else {
-                throw 'Install 64-bit Python 3.13 from https://www.python.org/downloads/windows/ first.'
+            }
+            if (-not $Python) {
+                $pathPython = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
+                if ($pathPython -and (Test-PythonRuntime $pathPython.Source @())) {
+                    $Python = $pathPython.Source
+                }
+            }
+            if (-not $Python) {
+                throw 'No supported 64-bit Python runtime found. Use the Windows portable ZIP or install Python 3.13 x64 from python.org and rerun install.cmd.'
             }
         }
-        & $Python @pythonArgs -c $versionCheck
-        if ($LASTEXITCODE -ne 0) { throw '64-bit CPython 3.10-3.14 is required.' }
+        if (-not (Test-PythonRuntime $Python $pythonArgs)) { throw '64-bit CPython 3.10-3.14 is required.' }
         & $Python @pythonArgs -m venv .venv
         if ($LASTEXITCODE -ne 0) { throw 'Could not create .venv.' }
     }

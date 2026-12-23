@@ -91,7 +91,8 @@ class H265Decoder:
             "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
         ]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+                                     stderr=subprocess.PIPE,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         with self._lock:
             self.latest = None
             self.latest_ts = 0.0

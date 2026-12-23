@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 
 def resolve_ffmpeg(explicit: str | None = None) -> str:
-    """定位 ffmpeg：显式配置 → PATH → 测试环境变量。
+    """定位 ffmpeg：显式配置、便携版自带程序、测试配置或 PATH。
 
     生产环境使用系统/配置的 ffmpeg；``ACQ_TEST_FFMPEG`` 仅用于测试环境显式指定。
     """
@@ -18,6 +20,10 @@ def resolve_ffmpeg(explicit: str | None = None) -> str:
         if found:
             return found
         raise FileNotFoundError(f"指定的 ffmpeg 不存在: {text}")
+    if getattr(sys, "frozen", False):
+        bundled = Path(sys.executable).resolve().parent / "ffmpeg" / "ffmpeg.exe"
+        if bundled.is_file():
+            return str(bundled)
     # 测试环境可用 ACQ_TEST_FFMPEG 显式指定；生产环境直接用系统 ffmpeg。
     env = os.environ.get("ACQ_TEST_FFMPEG")
     if env and os.path.isfile(env):
