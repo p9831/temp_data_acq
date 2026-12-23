@@ -6,7 +6,7 @@
 
 按 [README](../README.md) 安装并配置有线网卡。激活虚拟环境后，在项目目录运行 `python -m acq`，点击「连接相机」。默认相机 IP 为 `192.168.1.123`，用户名和密码均为 `admin`。改过的设置可用 `--host`、`--user` 和 `ACQ_CAMERA_PASSWORD` 覆盖。
 
-正式登记使用研究负责人确认的同意说明。把它保存为项目目录内的 `approved_consent.json`，使用 UTF-8 JSON，包含非空字符串 `version`（说明版本）和 `text`（说明全文）。用 `--p1-consent 文件路径` 可读取其他位置的文件。初次调试没有说明文件时，可以连接相机并检查预览和标定。模拟模式使用内置的模拟说明。
+正式登记使用研究团队确认、向受试者出示的研究参与说明。参照 [approved_consent.example.json](../approved_consent.example.json)，将说明版本写入 `version`，已确认的全文写入 `text`，另存为项目根目录的 `approved_consent.json`。程序启动时读取该文件。用 `--p1-consent 文件路径` 可指定其他位置。连接相机和检查预览无需准备这份说明，模拟模式使用内置说明。
 
 ## 现场操作
 

@@ -41,9 +41,16 @@ python -m acq
 
 PowerShell 也可直接运行 `.\.venv\Scripts\python.exe -m acq`。打开界面后点击「连接相机」。默认数据目录为 `WinterP1/`。
 
-正式登记前，将研究负责人确认的同意说明保存为项目目录内的 `approved_consent.json`，程序会在启动时自动读取。未放置时仍可打开界面、连接相机和查看预览。文件格式见[中文操作说明](docs/operation.md)。
-
 相机改过地址或用户名时，追加 `--host` 或 `--user`。相机改过密码时，在启动前设置环境变量 `ACQ_CAMERA_PASSWORD`。可用 `--output` 更改数据目录，或用 `--ffmpeg` 指定 FFmpeg 路径。
+
+## 4. 正式登记前准备研究参与说明
+
+`approved_consent.json` 保存采集现场向受试者出示的说明。受试者了解本研究及采集内容后，自行决定是否参加。操作员在界面逐人记录参与同意和数据共享范围，两项分开填写。安装、启动、连接相机、看预览和模拟自检都可以直接使用。当前版本在载入说明后才开放正式登记。
+
+1. 打开仓库根目录的 [approved_consent.example.json](approved_consent.example.json)。示例中的 `version` 留空，`text` 是占位提示。
+2. 文案确认后，将 `version` 填为该说明的实际版本号，例如 `v1.0`。将 `text` 替换为向受试者出示的已确认说明全文。
+3. 将填写好的文件以 UTF-8 JSON 另存为 `approved_consent.json`，和 `install.cmd`、`acq/` 放在同一层。每个正式采集点可使用研究团队确认的同一版本。这份正式文案保存在采集电脑上。
+4. 在项目目录运行 `python -m acq`。程序在启动时自动读取，操作员可在「本位登记与授权」中点「查看同意说明」。每次登记会在 `visit.json` 留存该次使用的说明版本和正文。
 
 ## 模拟自检
 
