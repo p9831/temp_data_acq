@@ -8,13 +8,13 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QLockFile, QSettings, QThreadPool, QTimer, Qt
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QFormLayout,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
     QRadioButton, QScrollArea, QSplitter, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from .. import p1, p1_clo
 from ..clothing import normalize_clothing
-from ..p1_shutter import POSES, SHARING, ShutterVisit
+from ..p1_shutter import POSES, SHARING, ShutterVisit, missing_poses
 from ..scales import SCALE_KEYS, WINTER_P1_SCALES
 from ..util import redact, wall_iso
 from .tasks import _STYLE, _Task, _TaskReceiver
@@ -122,7 +122,7 @@ class ShutterWindow(QMainWindow):
         splitter.addWidget(left)
 
         self.tabs = QTabWidget()
-        self.details = P1DetailsPanel(config.clothing_catalog, quick_footwear=True)
+        self.details = P1DetailsPanel(config.clothing_catalog, quick_footwear=True, ordered_profile=True)
         setup = self._settings.value(self._setup_key)
         if isinstance(setup, dict) and setup.get("location") and setup.get("distance_m"):
             self.details.set_location_history([setup], restore_default=True)
@@ -233,7 +233,9 @@ class ShutterWindow(QMainWindow):
         self.finish.clicked.connect(lambda: self._finish(False))
         self.abort = QPushButton("中止并保留已拍照片")
         self.abort.clicked.connect(lambda: self._finish(True))
-        for button in (self.finish, self.abort):
+        self.retake = QPushButton("作废本轮并重采")
+        self.retake.clicked.connect(self._void_and_restart)
+        for button in (self.finish, self.abort, self.retake):
             actions.addWidget(button)
         layout.addLayout(actions)
         self.last_visit = QLabel()
@@ -326,11 +328,11 @@ class ShutterWindow(QMainWindow):
         doc = self.store.doc
         active = bool(doc)
         capturing = active and doc["status"] == "active" and not busy
+        voided = active and doc["status"] == "voided"
         connected = self.controller.connected
         self.connect_camera.setText("断开相机" if connected else "连接相机")
-        self.connect_camera.setEnabled(not busy and not active)
+        self.connect_camera.setEnabled(not busy and (not active or voided))
         self.registration.setEnabled(not busy and not active)
-        self.begin.setEnabled(connected and self.approved.isChecked())
         self.operator.setEnabled(not busy and not active)
         self.details.setEnabled(not busy and (not active or capturing))
         self.details.setup.setEnabled(not active)
@@ -339,8 +341,6 @@ class ShutterWindow(QMainWindow):
         self.camera.set_connected(connected)
         self.auto_focus.setEnabled(connected and not busy)
         self.shutter_mode.setEnabled(not busy)
-        for button in self.shutters.values():
-            button.setEnabled(capturing and connected)
         self.survey.setEnabled(capturing)
         submitted = bool(doc and doc["vote_revisions"])
         self.submit_vote.setVisible(not submitted or self._editing_vote)
@@ -348,8 +348,9 @@ class ShutterWindow(QMainWindow):
         self.correct.setVisible(submitted and not self._editing_vote)
         for field in self.answers.values():
             field.setEnabled(not submitted or self._editing_vote)
-        self.finish.setEnabled(active and not busy)
         self.abort.setEnabled(capturing)
+        self.retake.setEnabled(not busy and (capturing or voided))
+        self.retake.setText("重试开始重采" if voided else "作废本轮并重采")
         self.counts.setText(self._count_text(doc))
         self._update_notice()
 
@@ -390,23 +391,46 @@ class ShutterWindow(QMainWindow):
 
     def _update_notice(self) -> None:
         doc = self.store.doc
-        if not doc or doc["status"] != "active":
-            self.notice.hide()
-            return
+        idle = self._task is None
+        unfilled = self.details.unfilled_profile()
+        connected = self.controller.connected
+        active = bool(doc and doc["status"] == "active")
+        self.begin.setEnabled(idle and not doc and connected and self.approved.isChecked() and not unfilled)
         pending = self._pending_questionnaire()
+        poses = missing_poses(doc) if active else []
+        for button in self.shutters.values():
+            button.setEnabled(idle and connected and active and not pending)
+        self.finish.setEnabled(idle and bool(doc) and (
+            doc["status"] == "finalizing" or (active and not pending and not poses and not unfilled)))
+        if not active:
+            message = ""
+            if doc and doc["status"] == "voided":
+                message = "本轮已作废。请点击「重试开始重采」为同一受试者开启新一轮。"
+            elif not doc and connected:
+                message = (f"第 1 步　先到「环境、受试者与衣物」填写{'、'.join(unfilled)}。"
+                           "无法提供的项目可用「空项记缺答」。" if unfilled
+                           else "第 1 步　核对资料和纸质同意后，点击「登记并开始本位」。")
+            self.notice.setText(message)
+            self.notice.setVisible(bool(message))
+            return
+        if pending:
+            parts = [f"第 2 步　{pending}"]
+        elif poses:
+            parts = [f"第 3 步　待拍 {'、'.join(poses)}，每种姿态至少一张成功照片"]
+        elif unfilled:
+            parts = ["第 4 步　问卷及三种姿态已齐，请先补齐基本资料或标记缺答"]
+        else:
+            parts = ["第 4 步　问卷及三种姿态已齐，可以「完成并下一位」"]
         if not pending and (missing_answers := self._missing_answers(doc)):
-            pending = f"问卷已提交，记录为缺答：{'、'.join(missing_answers)}"
+            parts.append(f"问卷缺答：{'、'.join(missing_answers)}")
+        if unfilled:
+            parts.append(f"基本资料待补：{'、'.join(unfilled)}")
         optional = [p1.ENV_FIELDS[key][0] for key, edit in self.details.environment_fields.items()
                     if not edit.text().strip()]
-        optional += [label for label, edit in (("年龄", self.details.age), ("身高", self.details.height),
-                                               ("体重", self.details.weight)) if not edit.text().strip()]
-        if self.details.sex.currentData() is None:
-            optional.append("性别")
         groups = self.details.clothing.selection()
         optional += [label for group, label in (("base_layer", "保暖层"), ("top", "上衣"), ("outer", "外套"),
                                                 ("bottom", "下装"), ("shoes", "鞋"), ("socks", "袜"))
                      if group in groups and not groups[group]]
-        parts = [pending] if pending else []
         if optional:
             parts.append(f"可补充：{'、'.join(optional)}")
         self.notice.setText("   ·   ".join(parts))
@@ -456,7 +480,7 @@ class ShutterWindow(QMainWindow):
             return self.store.begin(*args, self.controller.p1_shutter_config().to_dict())
 
         def done(doc):
-            self.status.setText(f"{doc['visit_id']} 已登记 · 看到姿态到位后按快门")
+            self.status.setText(f"{doc['visit_id']} 已登记 · 请先提交本轮问卷")
             self.vote_display.setText("本轮未提交")
             self.details.remember_location()
             self._settings.setValue(self._setup_key, {
@@ -506,12 +530,44 @@ class ShutterWindow(QMainWindow):
         self._editing_vote = True
         self._refresh()
 
+    def _reset_questionnaire(self) -> None:
+        for field in self.answers.values():
+            field.setCurrentIndex(0)
+        self.vote_display.clear()
+        self._editing_vote = False
+
+    def _void_and_restart(self) -> None:
+        doc = self.store.doc
+        if not doc or self._task is not None:
+            return
+        if doc["status"] == "active":
+            choice = QMessageBox.question(
+                self, "作废本轮并重采",
+                f"作废 {doc['visit_id']} 并为同一受试者开启新一轮？\n"
+                "原轮保留供核对，新一轮需重新提交问卷和拍齐三种姿态。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if choice != QMessageBox.StandardButton.Yes:
+                return
+
+        def done(new_doc):
+            self._reset_questionnaire()
+            self.last_visit.setText(f"{doc['visit_id']} 已作废 · {new_doc['visit_id']} 重采已开始")
+            self.status.setText("请重新提交问卷，然后拍摄三种姿态")
+            self.tabs.setCurrentIndex(0)
+            self.answers["TSV"].setFocus()
+
+        self._run(lambda: self.store.void_and_restart(self.controller.p1_shutter_config),
+                  done, "正在作废本轮并开启重采…")
+
     def _finish(self, aborted: bool) -> None:
         if not aborted and (pending := self._pending_questionnaire()):
             self.status.setText(f"本位尚未完成 · {pending}")
             self._focus_questionnaire()
             return
-        details = self._details()
+        doc = self.store.doc
+        details = {} if doc and doc["status"] == "finalizing" else self._details()
         if details is None:
             return
 
@@ -528,11 +584,10 @@ class ShutterWindow(QMainWindow):
             self.subject.clear()
             self.approved.setChecked(False)
             self.scope_buttons["undecided"].setChecked(True)
-            for field in self.answers.values():
-                field.setCurrentIndex(0)
-            self.vote_display.clear()
-            self._editing_vote = False
-            self.status.setText("本次照片与总表已对账，可以登记下一位")
+            self._reset_questionnaire()
+            message = ("本次原始记录已保存，可以登记下一位" if doc["status"] == "aborted"
+                       else "本次照片与总表已对账，可以登记下一位")
+            self.status.setText(message)
             self.tabs.setCurrentIndex(0)
             self.subject.setFocus()
             if self._closing:
@@ -579,7 +634,7 @@ class ShutterWindow(QMainWindow):
             self.status.setText("当前操作正在收尾，请稍后再关闭。")
             return
         self._closing = True
-        if self.store.doc is not None:
+        if self.store.doc is not None and self.store.doc["status"] != "voided":
             self._finish(True)
         else:
             self._shutdown()

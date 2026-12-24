@@ -24,7 +24,9 @@ from .scales import SCALE_KEYS, WINTER_P1_SCALES, option_by_code
 from .util import atomic_write_json, free_disk_bytes, fsync_dir, read_json, sha256_file, wall_iso, write_csv_atomic
 
 VERSION = "winter_p1_v2"
+WORKFLOW_VERSION = "ordered-1"
 POSES = {"front": "正面", "left": "左转", "right": "右转"}
+PROFILE_LABELS = {"age": "年龄", "sex": "性别", "height_cm": "身高", "weight_kg": "体重"}
 SHARING = {"project_only": "仅本课题使用", "request": "允许其他研究者申请使用",
            "public": "允许公开下载", "undecided": "未询问或未决定"}
 CSV_FIELDS = (
@@ -34,6 +36,11 @@ CSV_FIELDS = (
     "age", "sex", "height_cm", "weight_kg", "bmi", "building_stay", "sharing_scope",
 )
 VISIT_PATTERN = re.compile(r"([A-Z][A-Z0-9-]{1,19})_V(\d{2,})")
+
+
+def missing_poses(doc: dict) -> list[str]:
+    saved = {image["pose"] for image in doc["images"] if image["status"] == "saved"}
+    return [label for pose, label in POSES.items() if pose not in saved]
 
 
 def visits(root: Path) -> list[dict]:
@@ -111,10 +118,15 @@ class ShutterVisit:
         profile = SubjectProfile.from_dict(details["profile"], subject_id=identity)
         if errors := profile.validate():
             raise ValueError("、".join(errors))
+        declared = details.get("profile_missing", ())
+        missing = [key for key in PROFILE_LABELS if getattr(profile, key) is None]
+        if unfilled := [PROFILE_LABELS[key] for key in missing if key not in declared]:
+            raise ValueError(f"请填写{'、'.join(unfilled)}，或明确记为「缺答」")
         raw = details["clothing"]
         clothing = normalize_clothing(self.catalog, raw["groups"], other_note=raw["other_note"])
         history = p1.quick_history(details["history"], None)["values"]
-        return {"profile": profile.snapshot(), "clothing": clothing, "clo_estimate": p1_clo.estimate(clothing),
+        return {"profile": profile.snapshot(), "profile_missing": missing,
+                "clothing": clothing, "clo_estimate": p1_clo.estimate(clothing),
                 "building_stay": history["building_stay"], "note": history["special_note"],
                 "environment": self._environment(details.get("environment"), station)}
 
@@ -139,23 +151,35 @@ class ShutterVisit:
         if scope not in SHARING:
             raise ValueError("共享范围无效")
         self.setup = p1.capture_setup(location, distance, self.setup)
-        extra = self._details(subject, self.setup, details)
+        station = {**self.setup, "operator": operator.strip()}
+        extra = self._details(subject, station, details)
+        consent = {"participation": True, "sharing_scope": scope, "sharing_label": SHARING[scope],
+                   "recorded_time_iso": wall_iso()}
+        return self._open_visit(subject, station, consent, extra, camera)
+
+    def _open_visit(self, subject: str, station: dict, consent: dict, extra: dict, camera: dict,
+                    *, retake_of: str | None = None) -> dict:
+        previous = self.doc
         self.root.mkdir(parents=True, exist_ok=True)
         existing = [int(match[2]) for path in self.root.glob(f"{subject}_V*")
                     if (match := VISIT_PATTERN.fullmatch(path.name))]
         number = max(existing, default=0) + 1
+        if retake_of is None and number > 1:
+            prior_id = f"{subject}_V{number - 1:02}"
+            prior = read_json(str(self.root / prior_id / "visit.json"), default={})
+            if isinstance(prior, dict) and prior.get("status") == "voided" and prior.get("mock") == self.mock:
+                retake_of = prior_id
         visit_id = f"{subject}_V{number:02}"
         path = self.root / visit_id
         path.mkdir()
         now = wall_iso()
         self.doc = {
-            "schema_version": 1, "protocol_version": VERSION, "mock": self.mock,
+            "schema_version": 1, "protocol_version": VERSION, "workflow_version": WORKFLOW_VERSION, "mock": self.mock,
             "visit_id": visit_id, "subject_id": subject, "visit_number": number,
+            "retake_of_visit_id": retake_of,
             "status": "active", "start_time_iso": now, "start_monotonic": time.monotonic(),
             "clock_run_id": uuid.uuid4().hex, "end_time_iso": None,
-            "station": {**self.setup, "operator": operator.strip()},
-            "consent": {"participation": True, "sharing_scope": scope, "sharing_label": SHARING[scope],
-                        "recorded_time_iso": now},
+            "station": station, "consent": consent,
             "temperature": {"unit": "degC", "dtype": "float32", "formula": "float32(AD)*float32(a)+float32(b)",
                             "time_basis": "temperature_source_receive", "exposure_time_available": False},
             "preview": {"format": "gray8", "lower_degC": 20, "upper_degC": 40,
@@ -168,10 +192,30 @@ class ShutterVisit:
         try:
             self._write()
         except Exception:
-            self.doc = None
+            self.doc = previous
             path.rmdir()
             raise
         return self.doc
+
+    def void_and_restart(self, read_camera_config) -> dict:
+        previous = self.doc
+        if not previous or previous["status"] not in ("active", "voided"):
+            raise ValueError("只有正在采集或已作废待重采的到访可以开始重采")
+        if previous["status"] == "active":
+            self.doc = {**previous, "status": "voided", "void_reason": "operator_retake",
+                        "end_time_iso": wall_iso(), "end_monotonic": time.monotonic()}
+            try:
+                self._write()
+            except OSError:
+                self.doc = previous
+                raise
+        extra = copy.deepcopy({key: previous[key] for key in
+                               ("profile", "profile_missing", "clothing", "clo_estimate",
+                                "building_stay", "note", "environment")})
+        camera = read_camera_config().to_dict()
+        return self._open_visit(previous["subject_id"], copy.deepcopy(previous["station"]),
+                                copy.deepcopy(previous["consent"]), extra, camera,
+                                retake_of=previous["visit_id"])
 
     @property
     def directory(self) -> Path:
@@ -182,6 +226,8 @@ class ShutterVisit:
 
     def submit(self, codes: dict, stamp: tuple[float, str], *, correction: bool = False) -> dict:
         doc = self.doc
+        if not doc or doc["status"] != "active":
+            raise ValueError("请先登记本位再提交问卷")
         revisions = doc["vote_revisions"]
         if bool(revisions) != correction:
             raise ValueError("已提交时请使用「更正本轮」")
@@ -221,8 +267,10 @@ class ShutterVisit:
 
     def capture(self, pose: str, count: int, stamp: tuple[float, str], controller) -> dict:
         doc = self.doc
-        if doc["status"] != "active" or pose not in POSES or count not in (1, 3):
+        if not doc or doc["status"] != "active" or pose not in POSES or count not in (1, 3):
             raise ValueError("到访状态、姿态或拍摄张数无效")
+        if not doc["vote_revisions"]:
+            raise ValueError("请先提交本轮问卷，再拍摄三种姿态")
         burst_id = f"B{len(doc['bursts']) + 1:02}"
         prior = next((item["burst_id"] for item in reversed(doc["bursts"]) if item["pose"] == pose), None)
         burst = {"burst_id": burst_id, "pose": pose, "trigger_monotonic": stamp[0],
@@ -342,9 +390,13 @@ class ShutterVisit:
 
     def complete(self, details: dict, *, aborted: bool = False) -> dict:
         doc = self.doc
+        if not doc or doc["status"] not in ("active", "finalizing", "completed", "aborted"):
+            raise ValueError("没有可结束的采集轮次")
         if doc["status"] == "active":
             if not aborted and not doc["vote_revisions"]:
                 raise ValueError("本轮问卷尚未提交，请先点「提交本轮」")
+            if not aborted and (pending := missing_poses(doc)):
+                raise ValueError(f"还需成功拍摄{'、'.join(pending)}，每种姿态至少一张")
             doc.update(self._details(doc["subject_id"], doc["station"], details))
             self._reconcile()
             doc.update(status="finalizing", intended_status="aborted" if aborted else "completed",
@@ -387,6 +439,9 @@ class ShutterVisit:
         return count
 
     def _update_table(self) -> None:
+        if (self.doc.get("workflow_version") == WORKFLOW_VERSION
+                and self.doc.get("intended_status") != "completed"):
+            return
         self._verify_committed()
         path = self.root / "samples.csv"
         rows = {}

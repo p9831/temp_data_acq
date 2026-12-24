@@ -69,6 +69,7 @@ def build(archive: Path, output: Path) -> Path:
         shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", license_root / "Python-LICENSE.txt")
         shutil.copytree(ROOT / "docs" / "third_party_licenses", license_root, dirs_exist_ok=True)
         shutil.copyfile(ROOT / "docs" / "windows_portable.md", package / "Windows-便携版说明.md")
+        shutil.copyfile(ROOT / "docs" / "p1_quick_guide.md", package / "现场操作指南.md")
 
         pending = build_root / ARCHIVE_NAME
         with zipfile.ZipFile(pending, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4) as zipped:

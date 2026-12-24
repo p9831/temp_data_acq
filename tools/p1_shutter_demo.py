@@ -38,7 +38,7 @@ def verify_output(root: Path, evidence: Path) -> None:
         for row, image in zip(rows, doc["images"], strict=True):
             assert row["image_id"] == image["image_id"]
             delta = float(row["delta_s"])
-            assert delta < 0 if row["pose"] == "front" else delta > 0
+            assert delta >= 0
             tiff, png = root / row["tiff_path"], root / row["png_path"]
             for name, path in (("tiff", tiff), ("png", png)):
                 assert image["sha256"][name] == sha256_file(str(path))
@@ -144,9 +144,8 @@ def run(output: Path, screenshots: Path, font: Path | None) -> int:
             visit_dir = output / "P001_V01"
             QTest.qWait(650)
             assert not list(visit_dir.glob("*.tiff"))
-            click(window.shutters["front"])
-            wait(lambda: window._task is None and "正面 3/3 张已保存" in window.status.text())
-            click(window.finish)
+            assert all(not shutter.isEnabled() for shutter in window.shutters.values())
+            assert not window.finish.isEnabled()
             assert window.store.doc["status"] == "active"
             assert "TSV、TCV、TPV" in window.notice.text()
             shot("03a-questionnaire-missing")
@@ -155,18 +154,25 @@ def run(output: Path, screenshots: Path, font: Path | None) -> int:
                 answer.setFocus()
                 QTest.keyClick(answer, Qt.Key.Key_2)
                 answer.setCurrentIndex(answer.findData(code))
-            assert len(list(visit_dir.glob("*.tiff"))) == 3
+            assert not list(visit_dir.glob("*.tiff"))
             assert "已填写但未提交" in window.notice.text()
             shot("03b-questionnaire-not-submitted")
             click(window.submit_vote)
             wait(lambda: window._task is None and "已保存第 1 版" in window.vote_display.text())
             QTest.qWait(500)
-            assert len(list(visit_dir.glob("*.tiff"))) == 3
+            assert not list(visit_dir.glob("*.tiff"))
+            assert not window.finish.isEnabled()
+            assert "待拍 正面、左转、右转" in window.notice.text()
             shot("03-vote-submitted")
+            click(window.shutters["front"])
+            wait(lambda: window._task is None and "正面 3/3 张已保存" in window.status.text())
+            assert not window.finish.isEnabled()
             QTest.keyClick(window.preview, Qt.Key.Key_2)
             wait(lambda: window._task is None and "左转 3/3 张已保存" in window.status.text())
+            assert not window.finish.isEnabled()
             click(window.shutters["right"])
             wait(lambda: window._task is None and "右转 3/3 张已保存" in window.status.text())
+            assert window.finish.isEnabled()
             shot("04-nine-captures")
             click(window.finish)
             wait(lambda: window._task is None and window.store.doc is None)

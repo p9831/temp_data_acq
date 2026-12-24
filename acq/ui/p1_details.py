@@ -24,8 +24,9 @@ BROAD_CLOTHING = {
 
 
 class P1DetailsPanel(QWidget):
-    def __init__(self, base_catalog: dict, *, quick_footwear: bool = False) -> None:
+    def __init__(self, base_catalog: dict, *, quick_footwear: bool = False, ordered_profile: bool = False) -> None:
         super().__init__()
+        self.ordered_profile = ordered_profile
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
@@ -95,8 +96,12 @@ class P1DetailsPanel(QWidget):
         profile_layout.setSpacing(4)
         fields = QGridLayout()
         self.age, self.height, self.weight = QLineEdit(), QLineEdit(), QLineEdit()
+        self._profile_entries = (("age", "年龄", self.age, int), ("height_cm", "身高", self.height, float),
+                                 ("weight_kg", "体重", self.weight, float))
         self.sex = QComboBox()
-        self.sex.addItem("不详", None)
+        if self.ordered_profile:
+            self.sex.addItem("请选择", "unset")
+        self.sex.addItem("缺答" if self.ordered_profile else "不详", None)
         for code, label in SEX_OPTIONS:
             self.sex.addItem(label, code)
         for index, (label, edit) in enumerate((("年龄", self.age), ("性别", self.sex),
@@ -106,6 +111,10 @@ class P1DetailsPanel(QWidget):
         self.bmi = QLabel("BMI  —")
         self.bmi.setAccessibleName("BMI（自动计算）")
         fields.addWidget(self.bmi, 1, 4, Qt.AlignmentFlag.AlignRight)
+        if self.ordered_profile:
+            missing = QPushButton("空项记缺答")
+            missing.clicked.connect(self._mark_profile_missing)
+            fields.addWidget(missing, 0, 4)
         profile_layout.addLayout(fields)
         self.load_profile = QPushButton("读取原会话资料")
         self.load_profile.hide()
@@ -367,15 +376,30 @@ class P1DetailsPanel(QWidget):
         self.env_time_label.setText(f"{title} {display} · 距今 {max(0, int(age))} 秒{warning}")
         self.env_time_label.setToolTip(iso)
 
+    def _mark_profile_missing(self) -> None:
+        for _, _, edit, _ in self._profile_entries:
+            if not edit.text().strip():
+                edit.setText("缺答")
+        if self.sex.currentData() == "unset":
+            self.sex.setCurrentIndex(self.sex.findData(None))
+
+    def unfilled_profile(self) -> list[str]:
+        pending = [label for _, label, edit, _ in self._profile_entries if not edit.text().strip()]
+        if self.sex.currentData() == "unset":
+            pending.append("性别")
+        return pending
+
     def profile(self) -> dict:
-        fields = (("age", "年龄", self.age, int), ("height_cm", "身高", self.height, float),
-                  ("weight_kg", "体重", self.weight, float))
-        profile = {"sex": self.sex.currentData()}
-        for key, label, edit, parse in fields:
+        sex = self.sex.currentData()
+        profile = {"sex": None if sex == "unset" else sex}
+        for key, label, edit, parse in self._profile_entries:
+            text = edit.text().strip()
             try:
-                profile[key] = parse(edit.text().strip()) if edit.text().strip() else None
+                missing = not text or (self.ordered_profile and text == "缺答")
+                profile[key] = None if missing else parse(text)
             except ValueError as exc:
-                raise ValueError(f"{label}请输入数字，或留空") from exc
+                hint = "或填写「缺答」" if self.ordered_profile else "或留空"
+                raise ValueError(f"{label}请输入数字，{hint}") from exc
         return profile
 
     def payload(self) -> dict:
@@ -390,7 +414,7 @@ class P1DetailsPanel(QWidget):
                 self._last_entry = draft, wall_iso()
             environment = {**draft, "entered_time_iso": self._last_entry[1]}
             p1.environment_payload(environment)
-        return {
+        payload = {
             "environment": environment, "profile": self.profile(), "clothing": self.clothing.payload(),
             "profile_source_session_id": self.profile_source_session_id,
             "history": {
@@ -398,13 +422,20 @@ class P1DetailsPanel(QWidget):
                 "special_note": self.special_note.text(),
             },
         }
+        if self.ordered_profile:
+            payload["profile_missing"] = [key for key, _, edit, _ in self._profile_entries
+                                          if edit.text().strip() == "缺答"]
+            if self.sex.currentData() is None:
+                payload["profile_missing"].append("sex")
+        return payload
 
     def apply_profile(self, profile: dict, source: str | None = None) -> None:
         self.profile_source_session_id = source
         for key, edit in (("age", self.age), ("height_cm", self.height), ("weight_kg", self.weight)):
             value = profile.get(key)
             edit.setText(str(value) if value is not None else "")
-        self.sex.setCurrentIndex(max(self.sex.findData(profile.get("sex")), 0))
+        sex = profile.get("sex", "unset" if self.ordered_profile else None)
+        self.sex.setCurrentIndex(max(self.sex.findData(sex), 0))
 
     def saved(self, payload: dict, message: str) -> None:
         if payload.get("environment"):
