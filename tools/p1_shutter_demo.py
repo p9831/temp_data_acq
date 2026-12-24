@@ -107,6 +107,8 @@ def run(output: Path, screenshots: Path, font: Path | None) -> int:
         try:
             click(window.connect_camera)
             wait(lambda: window.controller.connected and window._task is None)
+            click(window.auto_focus)
+            wait(lambda: window._task is None and "自动对焦完成" in window.status.text())
             click(window.generate)
             wait(lambda: window.subject.text() == "P001")
             click(window.approved)
@@ -125,13 +127,15 @@ def run(output: Path, screenshots: Path, font: Path | None) -> int:
                 details.environment_fields[key].setText(value)
             for group, codes in (
                 ("base_layer", {"underwear", "no_thermal_layer"}), ("top", {"long_shirt", "thin_sweater"}),
-                ("outer", {"none"}), ("bottom", {"regular_pants"}), ("shoes", {"normal"}), ("socks", {"normal"}),
+                ("outer", {"none"}), ("bottom", {"regular_pants"}),
             ):
                 # 同一详细衣物控件的按键事件，快捷区域也会立即反映其选择。
                 details.folds[2].setChecked(True)
                 for code in codes:
                     details.clothing._buttons[group][code].click()
             details.folds[2].setChecked(False)
+            click(details.quick["shoes", ("normal",)])
+            click(details.quick["socks", ("normal",)])
             assert "0.73" in window.clo.text(), window.clo.text()
             shot("02-clothing-and-clo")
             window.tabs.setCurrentIndex(0)
@@ -164,6 +168,7 @@ def run(output: Path, screenshots: Path, font: Path | None) -> int:
                 assert {row["sharing_scope"] for row in csv.DictReader(csv_file)} == {"project_only"}
             assert all(not radio.isChecked() for code, radio in window.scope_buttons.items() if code != "undecided")
             assert not window.subject.text() and not window.approved.isChecked()
+            assert window.details.location.currentText() == "第一食堂一楼"
             shot("05-completed")
         except Exception:
             failed = True

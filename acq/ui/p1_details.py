@@ -24,7 +24,7 @@ BROAD_CLOTHING = {
 
 
 class P1DetailsPanel(QWidget):
-    def __init__(self, base_catalog: dict) -> None:
+    def __init__(self, base_catalog: dict, *, quick_footwear: bool = False) -> None:
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -150,6 +150,12 @@ class P1DetailsPanel(QWidget):
             ("bottom", "下装", [("薄长裤", ("thin_pants",)), ("普通长裤", ("regular_pants",)),
                                ("厚长裤", ("thick_pants",)), ("裙装", ("skirt_unspecified",))]),
         )
+        if quick_footwear:
+            for group, label in (("shoes", "鞋"), ("socks", "袜")):
+                options = self.groups.get(group, {}).get("options", ())
+                items = [(item["label"], (item["code"],)) for item in options]
+                rows += tuple((group, label if start == 0 else "", items[start:start + 5])
+                              for start in range(0, len(items), 5))
         for row, (group, label, items) in enumerate(rows):
             clothes_layout.addWidget(QLabel(label), row, 0)
             for col, (text, codes) in enumerate(items, 1):
@@ -234,11 +240,14 @@ class P1DetailsPanel(QWidget):
         blocked = self.location.blockSignals(True)
         self.location.clear()
         self.location.addItems(self._recent_setups)
-        self.location.setEditText(current)
+        index = self.location.findText(current)
+        self.location.setCurrentIndex(index)
+        if index < 0:
+            self.location.setEditText(current)
         self.location.blockSignals(blocked)
         if restore_default and not current.strip() and setups:
             first = setups[0]
-            self.location.setEditText(first["location"])
+            self.location.setCurrentIndex(0)
             self.distance.setText(str(first["distance_m"]))
 
     def remember_location(self) -> None:

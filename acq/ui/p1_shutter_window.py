@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QLockFile, QThreadPool, QTimer, Qt
+from PySide6.QtCore import QEvent, QLockFile, QSettings, QThreadPool, QTimer, Qt
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QFormLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
@@ -31,9 +31,11 @@ def _choice(items) -> QComboBox:
 
 
 class ShutterWindow(QMainWindow):
-    def __init__(self, config, controller):
+    def __init__(self, config, controller, *, settings: QSettings | None = None):
         super().__init__()
         self.config, self.controller = config, controller
+        self._settings = settings if settings is not None else QSettings("AT600P-Acq", "WinterP1")
+        self._setup_key = "mock/last_setup" if config.mock else "camera/last_setup"
         self.store = ShutterVisit(Path(config.output_root).resolve(), config.clothing_catalog, config.mock)
         self._root_lock = None
         self._task = None
@@ -77,6 +79,10 @@ class ShutterWindow(QMainWindow):
         self.preview.setMinimumHeight(275)
         left_layout.addWidget(self.preview, 1)
         toolbar = QHBoxLayout()
+        self.auto_focus = QPushButton("自动对焦")
+        self.auto_focus.setToolTip("对当前预览中的受试者执行一次相机自动对焦")
+        self.auto_focus.clicked.connect(lambda: self._focus_camera("auto", {}))
+        toolbar.addWidget(self.auto_focus)
         toolbar.addWidget(QLabel("受试者的左手、右手决定方向"))
         toolbar.addStretch()
         self.shutter_mode = _choice([("单张", 1), ("连拍 3 张", 3)])
@@ -104,7 +110,10 @@ class ShutterWindow(QMainWindow):
         splitter.addWidget(left)
 
         self.tabs = QTabWidget()
-        self.details = P1DetailsPanel(config.clothing_catalog)
+        self.details = P1DetailsPanel(config.clothing_catalog, quick_footwear=True)
+        setup = self._settings.value(self._setup_key)
+        if isinstance(setup, dict) and setup.get("location") and setup.get("distance_m"):
+            self.details.set_location_history([setup], restore_default=True)
         self.details.save.clicked.connect(self._save_details)
         self.details.load_profile.hide()
         self.details.find_reading.clicked.connect(self._find_reading)
@@ -120,8 +129,7 @@ class ShutterWindow(QMainWindow):
             lambda: self.controller.apply_camera_settings(settings), self.camera.set_snapshot))
         self.camera.recalibrate_requested.connect(lambda: self._run(
             self.controller.recalibrate, self.camera.set_calibration_result))
-        self.camera.focus_requested.connect(lambda action, kwargs: self._run(
-            lambda: self.controller.refocus(action, **kwargs), self.camera.set_focus_state))
+        self.camera.focus_requested.connect(self._focus_camera)
         self._build_survey()
         self._tab("环境、受试者与衣物", self.details)
         self._tab("相机与标定", self.camera)
@@ -273,6 +281,15 @@ class ShutterWindow(QMainWindow):
 
         self._run(work, done, "正在切换相机连接…")
 
+    def _focus_camera(self, action: str, kwargs: dict) -> None:
+        def done(focus):
+            self.camera.set_focus_state(focus)
+            if action == "auto":
+                self.status.setText("自动对焦完成 · 请查看预览确认清晰后拍摄")
+
+        message = "正在自动对焦，请保持姿态…" if action == "auto" else None
+        self._run(lambda: self.controller.refocus(action, **kwargs), done, message)
+
     def _tick(self) -> None:
         if self.controller.connected:
             try:
@@ -301,6 +318,7 @@ class ShutterWindow(QMainWindow):
         self.details.save.setEnabled(capturing)
         self.camera.setEnabled(not busy)
         self.camera.set_connected(connected)
+        self.auto_focus.setEnabled(connected and not busy)
         self.shutter_mode.setEnabled(not busy)
         for button in self.shutters.values():
             button.setEnabled(capturing and connected)
@@ -362,6 +380,9 @@ class ShutterWindow(QMainWindow):
             self.status.setText(f"{doc['visit_id']} 已登记 · 看到姿态到位后按快门")
             self.vote_display.setText("本轮未提交")
             self.details.remember_location()
+            self._settings.setValue(self._setup_key, {
+                key: doc["station"][key] for key in ("location", "distance_m")
+            })
             self.tabs.setCurrentIndex(0)
             self.preview.setFocus()
 

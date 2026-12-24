@@ -195,7 +195,7 @@ class ShutterWindowTest(unittest.TestCase):
 
     def test_hotkey_focus_repeat_and_handoff(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtCore import QEvent, QSettings, Qt
         from PySide6.QtGui import QKeyEvent
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
@@ -205,7 +205,9 @@ class ShutterWindowTest(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as root:
             config = AppConfig(mock=True, preset=VERSION, output_root=root, operator="mock")
-            test_window = ShutterWindow(config, build_controller(config))
+            settings_path = str(Path(root) / "setup-test.ini")
+            settings = QSettings(settings_path, QSettings.Format.IniFormat)
+            test_window = ShutterWindow(config, build_controller(config), settings=settings)
             test_window.show()
             test_window.activateWindow()
 
@@ -216,14 +218,25 @@ class ShutterWindowTest(unittest.TestCase):
                 self.assertTrue(predicate(), test_window.status.text())
 
             try:
+                self.assertFalse(test_window.auto_focus.isEnabled())
                 test_window.connect_camera.click()
                 wait(lambda: test_window.controller.connected and test_window._task is None)
+                self.assertTrue(test_window.auto_focus.isEnabled())
+                test_window.auto_focus.click()
+                self.assertFalse(test_window.auto_focus.isEnabled())
+                wait(lambda: test_window._task is None and "自动对焦完成" in test_window.status.text())
+                self.assertEqual(test_window.controller.read_camera_config().focus.auto_focus_calls, 1)
                 self.assertFalse(test_window.begin.isEnabled())
                 test_window.subject.setText("P001")
                 test_window.details.location.setEditText("食堂")
+                test_window.details.distance.setText("2.35")
                 test_window.details.instrument_edit.setText("模拟仪表")
                 test_window.details.age.setText("24")
                 test_window.details.quick["top", ("long_shirt",)].click()
+                test_window.details.quick["shoes", ("normal",)].click()
+                test_window.details.quick["socks", ("thick",)].click()
+                self.assertFalse(test_window.details.folds[2].isChecked())
+                self.assertEqual(test_window.details.clothing.selection()["socks"], ["thick"])
                 test_window.approved.setChecked(True)
                 test_window.scope_buttons["request"].setChecked(True)
                 self.assertTrue(test_window.begin.isEnabled())
@@ -247,6 +260,9 @@ class ShutterWindowTest(unittest.TestCase):
                 wait(lambda: test_window.store.doc is None and test_window._task is None)
                 with (Path(root) / "samples.csv").open(encoding="utf-8-sig", newline="") as stream:
                     self.assertEqual(next(csv.DictReader(stream))["sharing_scope"], "request")
+                clothing = read_json(str(Path(root) / "P001_V01" / "visit.json"))["clothing"]["groups"]
+                self.assertEqual(clothing["shoes"]["codes"], ["normal"])
+                self.assertEqual(clothing["socks"]["codes"], ["thick"])
                 self.assertFalse(test_window.approved.isChecked())
                 self.assertTrue(test_window.scope_buttons["undecided"].isChecked())
                 self.assertEqual(test_window.subject.text(), "")
@@ -254,8 +270,21 @@ class ShutterWindowTest(unittest.TestCase):
                 self.assertFalse(any(button.isChecked() for button in test_window.details.quick.values()))
                 self.assertTrue(all(field.currentData() == "unset" for field in test_window.answers.values()))
                 self.assertEqual(test_window.details.location.currentText(), "食堂")
+                self.assertEqual(test_window.details.distance.text(), "2.35")
                 self.assertEqual(test_window.details.instrument_edit.text(), "模拟仪表")
                 self.assertTrue(test_window.controller.connected)
             finally:
                 test_window.close()
                 wait(lambda: not test_window.isVisible())
+
+            settings.sync()
+            restored = ShutterWindow(config, build_controller(config),
+                                     settings=QSettings(settings_path, QSettings.Format.IniFormat))
+            restored.show()
+            try:
+                self.assertEqual(restored.details.location.currentText(), "食堂")
+                self.assertEqual(restored.details.distance.text(), "2.35")
+                self.assertFalse(any(button.isChecked() for button in restored.details.quick.values()))
+            finally:
+                restored.close()
+                wait(lambda: not restored.isVisible())

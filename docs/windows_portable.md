@@ -4,6 +4,8 @@
 
 真实相机启动后点击「连接相机」。有线网卡通常设为 `192.168.1.100/24`，相机默认 IP 为 `192.168.1.123`，账号和密码均为 `admin`。只模拟时，在解压后的文件夹打开 PowerShell，运行 `.\TempDataAcq.exe --mock --output WinterP1_mock`。
 
+预览下方可点「自动对焦」。等待完成后先确认预览清晰，再按快门。鞋、袜可在「本次着装」直接选择。采集地点和拍摄距离在换人时保留，重开程序沿用上次登记的设置。
+
 ## 维护者重新打包
 
 使用 Windows x64 和 Python 3.13。创建并激活 `.venv` 后，执行 `python -m pip install -r requirements-build-windows.txt`。下载下文指定的 FFmpeg ZIP，无需解压。
