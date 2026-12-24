@@ -343,6 +343,8 @@ class ShutterVisit:
     def complete(self, details: dict, *, aborted: bool = False) -> dict:
         doc = self.doc
         if doc["status"] == "active":
+            if not aborted and not doc["vote_revisions"]:
+                raise ValueError("本轮问卷尚未提交，请先点「提交本轮」")
             doc.update(self._details(doc["subject_id"], doc["station"], details))
             self._reconcile()
             doc.update(status="finalizing", intended_status="aborted" if aborted else "completed",

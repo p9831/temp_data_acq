@@ -146,12 +146,18 @@ def run(output: Path, screenshots: Path, font: Path | None) -> int:
             assert not list(visit_dir.glob("*.tiff"))
             click(window.shutters["front"])
             wait(lambda: window._task is None and "正面 3/3 张已保存" in window.status.text())
+            click(window.finish)
+            assert window.store.doc["status"] == "active"
+            assert "TSV、TCV、TPV" in window.notice.text()
+            shot("03a-questionnaire-missing")
             for key, code in (("TSV", -1), ("TCV", 1), ("TPV", 1)):
                 answer = window.answers[key]
                 answer.setFocus()
                 QTest.keyClick(answer, Qt.Key.Key_2)
                 answer.setCurrentIndex(answer.findData(code))
             assert len(list(visit_dir.glob("*.tiff"))) == 3
+            assert "已填写但未提交" in window.notice.text()
+            shot("03b-questionnaire-not-submitted")
             click(window.submit_vote)
             wait(lambda: window._task is None and "已保存第 1 版" in window.vote_display.text())
             QTest.qWait(500)

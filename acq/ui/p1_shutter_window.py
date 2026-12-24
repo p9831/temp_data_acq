@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QRadioButton, QScrollArea, QSplitter, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from .. import p1_clo
+from .. import p1, p1_clo
 from ..clothing import normalize_clothing
 from ..p1_shutter import POSES, SHARING, ShutterVisit
 from ..scales import SCALE_KEYS, WINTER_P1_SCALES
@@ -49,10 +49,22 @@ class ShutterWindow(QMainWindow):
                                   border: 1px solid #143d61; border-radius: 6px; padding: 6px 8px; }
             QPushButton#shutter:hover { background: #205c91; }
             QPushButton#shutter:disabled { background: #dfe7ee; color: #5b7186; border-color: #cbd7e1; }
+            QLabel#p1Error, QLabel#p1Notice { font-weight: bold; border-radius: 5px; padding: 5px 8px; }
+            QLabel#p1Error { color: #b71c1c; background: #ffebee; border: 1px solid #e53935; }
+            QLabel#p1Notice { color: #714b05; background: #fff4cf; border: 1px solid #e3ba59; }
         """)
         self.resize(config.ui.window_width or 1366, config.ui.window_height or 768)
         root = QWidget()
         layout = QVBoxLayout(root)
+        self.error_notice = QLabel()
+        self.notice = QLabel()
+        for label, name in ((self.error_notice, "p1Error"), (self.notice, "p1Notice")):
+            label.setObjectName(name)
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            label.hide()
+            layout.addWidget(label)
         head = QHBoxLayout()
         head.addWidget(QLabel("模拟相机" if config.mock else "AT600P"))
         head.addWidget(QLabel("数据目录"))
@@ -133,6 +145,12 @@ class ShutterWindow(QMainWindow):
         self._build_survey()
         self._tab("环境、受试者与衣物", self.details)
         self._tab("相机与标定", self.camera)
+        for combo in (*self.answers.values(), self.details.sex):
+            combo.currentIndexChanged.connect(self._update_notice)
+        for edit in (*self.details.environment_fields.values(), self.details.age,
+                     self.details.height, self.details.weight):
+            edit.textChanged.connect(self._update_notice)
+        self.details.clothing.selection_changed.connect(self._update_notice)
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(0, 6)
         splitter.setStretchFactor(1, 5)
@@ -243,6 +261,7 @@ class ShutterWindow(QMainWindow):
     def _run(self, fn, done=None, message: str | None = None) -> None:
         if self._task is not None:
             return
+        self.error_notice.hide()
         if message:
             self.status.setText(message)
         task = _Task(fn)
@@ -257,7 +276,7 @@ class ShutterWindow(QMainWindow):
 
         def failed(reason):
             self._closing = False
-            self.status.setText(f"操作失败 · {redact(reason, [self.config.camera.password])}")
+            self._show_error(f"操作失败 · {redact(reason, [self.config.camera.password])}")
             self._refresh()
 
         receiver = _TaskReceiver(self, finish, failed, drop)
@@ -332,6 +351,66 @@ class ShutterWindow(QMainWindow):
         self.finish.setEnabled(active and not busy)
         self.abort.setEnabled(capturing)
         self.counts.setText(self._count_text(doc))
+        self._update_notice()
+
+    def _show_error(self, text: str) -> None:
+        self.status.setText(text)
+        self.error_notice.setText(text)
+        self.error_notice.show()
+
+    def _unset_questions(self) -> list[str]:
+        return [key for key, field in self.answers.items() if field.currentData() == "unset"]
+
+    def _pending_questionnaire(self) -> str:
+        doc = self.store.doc
+        if not doc or doc["status"] != "active":
+            return ""
+        revisions = doc["vote_revisions"]
+        if revisions:
+            saved = revisions[-1]["answers"]
+            if self._editing_vote and any(field.currentData() != saved[key]["code"]
+                                          for key, field in self.answers.items()):
+                return "问卷更正未保存，请点「保存更正」"
+            return ""
+        if missing := self._unset_questions():
+            return f"问卷未填写：{'、'.join(missing)}。请选答案或「缺答」，再提交本轮"
+        return "问卷已填写但未提交，请点「提交本轮」"
+
+    def _focus_questionnaire(self) -> None:
+        self.tabs.setCurrentIndex(0)
+        missing = self._unset_questions()
+        (self.answers[missing[0]] if missing else self.submit_vote).setFocus()
+
+    @staticmethod
+    def _missing_answers(doc: dict) -> list[str]:
+        revisions = doc["vote_revisions"]
+        if not revisions:
+            return []
+        return [key for key, answer in revisions[-1]["answers"].items() if answer["code"] is None]
+
+    def _update_notice(self) -> None:
+        doc = self.store.doc
+        if not doc or doc["status"] != "active":
+            self.notice.hide()
+            return
+        pending = self._pending_questionnaire()
+        if not pending and (missing_answers := self._missing_answers(doc)):
+            pending = f"问卷已提交，记录为缺答：{'、'.join(missing_answers)}"
+        optional = [p1.ENV_FIELDS[key][0] for key, edit in self.details.environment_fields.items()
+                    if not edit.text().strip()]
+        optional += [label for label, edit in (("年龄", self.details.age), ("身高", self.details.height),
+                                               ("体重", self.details.weight)) if not edit.text().strip()]
+        if self.details.sex.currentData() is None:
+            optional.append("性别")
+        groups = self.details.clothing.selection()
+        optional += [label for group, label in (("base_layer", "保暖层"), ("top", "上衣"), ("outer", "外套"),
+                                                ("bottom", "下装"), ("shoes", "鞋"), ("socks", "袜"))
+                     if group in groups and not groups[group]]
+        parts = [pending] if pending else []
+        if optional:
+            parts.append(f"可补充：{'、'.join(optional)}")
+        self.notice.setText("   ·   ".join(parts))
+        self.notice.setVisible(bool(parts))
 
     @staticmethod
     def _count_text(doc: dict | None) -> str:
@@ -343,7 +422,7 @@ class ShutterWindow(QMainWindow):
         try:
             return self.details.payload()
         except ValueError as exc:
-            self.status.setText(str(exc))
+            self._show_error(str(exc))
             return None
 
     def _lock_root(self) -> None:
@@ -396,7 +475,9 @@ class ShutterWindow(QMainWindow):
             result = f"{POSES[pose]} {len(burst['images'])}/{count} 张已保存"
             if burst["failures"]:
                 result += f" · {burst['failures'][0]['reason']}"
-            self.status.setText(result)
+                self._show_error(result)
+            else:
+                self.status.setText(result)
             self.preview.setFocus()
 
         self._run(lambda: self.store.capture(pose, count, stamp, self.controller), done,
@@ -405,8 +486,9 @@ class ShutterWindow(QMainWindow):
     def _submit(self) -> None:
         stamp = (time.monotonic(), wall_iso())
         codes = {key: field.currentData() for key, field in self.answers.items()}
-        if "unset" in codes.values():
-            self.status.setText("请为每题选择答案或「缺答」")
+        if missing := self._unset_questions():
+            self.status.setText(f"请为{'、'.join(missing)}选择答案或「缺答」")
+            self._focus_questionnaire()
             return
         correction = self._editing_vote
 
@@ -425,12 +507,18 @@ class ShutterWindow(QMainWindow):
         self._refresh()
 
     def _finish(self, aborted: bool) -> None:
+        if not aborted and (pending := self._pending_questionnaire()):
+            self.status.setText(f"本位尚未完成 · {pending}")
+            self._focus_questionnaire()
+            return
         details = self._details()
         if details is None:
             return
 
         def done(doc):
             vote = "问卷已提交" if doc["vote_revisions"] else "问卷未提交"
+            if missing := self._missing_answers(doc):
+                vote += f"（缺答：{'、'.join(missing)}）"
             self.last_visit.setText(
                 f"{doc['visit_id']} · {'中止已保存' if doc['status'] == 'aborted' else '完成并已保存'}"
                 f"\n{self._count_text(doc)} · {vote}")
